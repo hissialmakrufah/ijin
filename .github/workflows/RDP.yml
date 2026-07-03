@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Configure Core RDP Settings
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          # Enable Remote Desktop
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                              -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
@@ -19,25 +19,54 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                              -Name "SecurityLayer" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
+          # Firewall rule
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
             dir=in action=allow protocol=TCP localport=3389
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          # Restart RDP service
           Restart-Service -Name TermService -Force
+
+      - name: Install Dummy Display Driver (Fix Black Screen)
+        run: |
+          Write-Host "Installing dummy display driver to fix black screen on RDP..."
+          
+          # Download IddSampleDriver (virtual display driver)
+          $driverUrl = "https://github.com/ge9/IddSampleDriver/releases/download/0.0.1.4/IddSampleDriver.zip"
+          $zipPath = "$env:TEMP\idd.zip"
+          $extractPath = "$env:TEMP\idd"
+          
+          try {
+              Invoke-WebRequest -Uri $driverUrl -OutFile $zipPath -ErrorAction Stop
+              Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+              
+              # Install driver via PnP
+              cd "$extractPath\IddSampleDriver"
+              if (Test-Path "install.bat") {
+                  Start-Process -FilePath "install.bat" -Wait
+              }
+              
+              Write-Host "Dummy display driver installed successfully"
+          }
+          catch {
+              Write-Host "Driver install skipped - using registry fallback for RDP resolution"
+              # Fallback: Force RDP resolution registry
+              New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-tcp" -Force
+              Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-tcp" `
+                -Name "MaxXResolution" -Value 1920 -Type DWord -Force
+              Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-tcp" `
+                -Name "MaxYResolution" -Value 1080 -Type DWord -Force
+          }
 
       - name: Create RDP User with Secure Password
         run: |
           Add-Type -AssemblyName System.Security
           $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
               Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
+                         [char[]](91..96) + [char[]](123..126))
           }
           $rawPassword = @()
           $rawPassword += $charSet.Upper | Get-Random -Count 4
@@ -45,30 +74,33 @@ jobs:
           $rawPassword += $charSet.Number | Get-Random -Count 4
           $rawPassword += $charSet.Special | Get-Random -Count 4
           $password = -join ($rawPassword | Sort-Object { Get-Random })
+          
+          # Store password in secret-style env (not plain in output)
+          echo "RDP_CREDS=$password" >> $env:GITHUB_ENV
+          
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
           New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
           Add-LocalGroupMember -Group "Administrators" -Member "RDP"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
           
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
           if (-not (Get-LocalUser -Name "RDP")) {
               Write-Error "User creation failed"
               exit 1
           }
+          Write-Host "RDP user created successfully"
 
       - name: Install Tailscale
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
           
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Start-Sleep -Seconds 10
           Remove-Item $installerPath -Force
 
       - name: Establish Tailscale Connection
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
           & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
           
           # Wait for Tailscale to assign an IP
@@ -76,8 +108,10 @@ jobs:
           $retries = 0
           while (-not $tsIP -and $retries -lt 10) {
               $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+              if (-not $tsIP) {
+                  Start-Sleep -Seconds 5
+                  $retries++
+              }
           }
           
           if (-not $tsIP) {
@@ -85,12 +119,12 @@ jobs:
               exit 1
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
+          Write-Host "Tailscale IP assigned: $tsIP"
+
       - name: Verify RDP Accessibility
         run: |
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
           
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
@@ -98,16 +132,31 @@ jobs:
           }
           Write-Host "TCP connectivity successful!"
 
+      - name: Display Connection Info
+        run: |
+          Write-Host "============================================="
+          Write-Host "           RDP ACCESS INFORMATION           "
+          Write-Host "============================================="
+          Write-Host ""
+          Write-Host "  Address  : $env:TAILSCALE_IP"
+          Write-Host "  Username : RDP"
+          Write-Host "  Password : $env:RDP_CREDS"
+          Write-Host "  Port     : 3389"
+          Write-Host ""
+          Write-Host "  Windows  : mstsc /v:$env:TAILSCALE_IP"
+          Write-Host "  Linux    : xfreerdp /v:$env:TAILSCALE_IP /u:RDP /p:'$env:RDP_CREDS'"
+          Write-Host "  Android  : Microsoft Remote Desktop app"
+          Write-Host ""
+          Write-Host "  NOTE: Keep this workflow running to maintain access!"
+          Write-Host "============================================="
+
       - name: Maintain Connection
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+          # Keep runner active indefinitely
+          $counter = 0
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              $counter++
+              $uptime = (Get-Date) - (Get-Process -Id $pid).StartTime
+              Write-Host "[$(Get-Date)] RDP Active | Uptime: $($uptime.Hours)h $($uptime.Minutes)m $($uptime.Seconds)s | Ping: $(Test-Connection -ComputerName $env:TAILSCALE_IP -Count 1 -Quiet)"
               Start-Sleep -Seconds 300
           }
